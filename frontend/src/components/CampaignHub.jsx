@@ -12,10 +12,24 @@ import {
     ChevronUp,
     RefreshCw,
     ShieldCheck,
+    Download,
 } from 'lucide-react'
+
+function formatResetTime(resetsAt) {
+    if (!resetsAt) return null
+    const d = new Date(resetsAt)
+    if (Number.isNaN(d.getTime())) return null
+    return d.toLocaleString(undefined, {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+    })
+}
 
 export default function CampaignHub({ campaignData, onRefresh, token, showDropzone, setShowDropzone }) {
     const [dispatching, setDispatching] = useState(false)
+    const [exporting, setExporting] = useState(null)
     const [dispatchMsg, setDispatchMsg] = useState(null)
     const [dispatchError, setDispatchError] = useState(null)
 
@@ -31,10 +45,38 @@ export default function CampaignHub({ campaignData, onRefresh, token, showDropzo
     const bounced = campaign?.bounced_count || 0
     const sentToday = today?.sent_count || 0
     const dailyLimit = today?.daily_limit || 200
-    const remainingToday = today?.remaining_quota || 0
+    const remainingToday = today?.over_quota ? 0 : (today?.remaining_quota || 0)
+    const resetLabel = formatResetTime(today?.resets_at)
 
     const progressPct = total > 0 ? ((accepted / total) * 100).toFixed(1) : 0
     const todayPct = dailyLimit > 0 ? Math.min(100, (sentToday / dailyLimit) * 100).toFixed(0) : 0
+
+    const handleExport = async (scope) => {
+        setExporting(scope)
+        setDispatchError(null)
+        try {
+            const res = await fetch(
+                `/api/d1/campaigns/export?campaign_id=${encodeURIComponent(campaign.id)}&scope=${scope}`,
+                { headers: { Authorization: `Bearer ${token}` } }
+            )
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`)
+            }
+            const blob = await res.blob()
+            const url = window.URL.createObjectURL(blob)
+            const a = document.createElement('a')
+            a.href = url
+            a.download = `reporte_${scope === 'failed' ? 'fallidos' : 'completo'}_${campaign.id}.csv`
+            document.body.appendChild(a)
+            a.click()
+            a.remove()
+            window.URL.revokeObjectURL(url)
+        } catch (err) {
+            setDispatchError('No se pudo exportar el reporte CSV de la campaña.')
+        } finally {
+            setExporting(null)
+        }
+    }
 
     const handleDispatch = async () => {
         if (remainingToday <= 0) return
@@ -89,7 +131,25 @@ export default function CampaignHub({ campaignData, onRefresh, token, showDropzo
                     </div>
                 </div>
 
-                <div className="flex items-center gap-2 w-full sm:w-auto justify-end">
+                <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto justify-end">
+                    <button
+                        onClick={() => handleExport('failed')}
+                        disabled={exporting !== null}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/30 text-rose-300 hover:text-white text-xs font-medium transition-colors disabled:opacity-50"
+                        title="Descargar CSV con rebotes y suprimidos"
+                    >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{exporting === 'failed' ? 'Exportando...' : 'Fallidos CSV'}</span>
+                    </button>
+                    <button
+                        onClick={() => handleExport('all')}
+                        disabled={exporting !== null}
+                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-500/30 text-emerald-300 hover:text-white text-xs font-medium transition-colors disabled:opacity-50"
+                        title="Descargar CSV completo de la campaña"
+                    >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>{exporting === 'all' ? 'Exportando...' : 'Reporte CSV'}</span>
+                    </button>
                     <button
                         onClick={onRefresh}
                         className="p-2 rounded-lg bg-surface-800/60 hover:bg-surface-700 text-surface-400 hover:text-white transition-colors"
@@ -170,12 +230,14 @@ export default function CampaignHub({ campaignData, onRefresh, token, showDropzo
                     <p className="text-[11px] text-surface-400">
                         {remainingToday > 0 ? (
                             <span>
-                                Quedan <strong className="text-emerald-400 font-mono">{remainingToday}</strong> envíos disponibles hoy antes del límite de seguridad.
+                                Quedan <strong className="text-emerald-400 font-mono">{remainingToday}</strong> envíos disponibles hoy (ventana 24 hs de Cloudflare{resetLabel ? ` • reinicio: ${resetLabel}` : ''}).
                             </span>
                         ) : (
                             <span className="text-amber-400 flex items-center gap-1">
                                 <AlertCircle className="w-3 h-3 flex-shrink-0" />
-                                Cupo de hoy alcanzado. El próximo lote se habilitará automáticamente tras el restablecimiento a las 00:00 UTC.
+                                {resetLabel
+                                    ? `Cupo de 24 hs alcanzado. Próximo lote habilitado el ${resetLabel} hs.`
+                                    : 'Cupo de 24 hs alcanzado. Esperando restablecimiento de Cloudflare.'}
                             </span>
                         )}
                     </p>

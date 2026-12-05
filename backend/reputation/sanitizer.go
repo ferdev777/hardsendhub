@@ -18,45 +18,67 @@ type SanitizeResult struct {
 
 // domainCorrections maps known typos to their canonical form.
 // Keys must be lowercase. Values are the correct domain.
+// IMPORTANT: Never rewrite valid country-specific domains like hotmail.com.ar,
+// yahoo.com.ar, or live.com.ar — those are distinct real mailboxes in Argentina.
 var domainCorrections = map[string]string{
-	// Gmail variants
-	"gmai.com":        "gmail.com",
-	"gmial.com":       "gmail.com",
-	"gmal.com":        "gmail.com",
-	"gnail.com":       "gmail.com",
-	"gamil.com":       "gmail.com",
-	"gmaill.com":      "gmail.com",
-	"gmil.com":        "gmail.com",
-	"gmail.com.ar":    "gmail.com",
-	"gmail.con":       "gmail.com",
-	"gmail.cpm":       "gmail.com",
-	"gmail.cob":       "gmail.com",
-	"gmail.co":        "gmail.com",
-	// Hotmail variants
-	"hotmial.com":     "hotmail.com",
-	"homtail.com":     "hotmail.com",
-	"hotamil.com":     "hotmail.com",
-	"hotmail.con":     "hotmail.com",
-	"hotmail.cpm":     "hotmail.com",
-	"hotmail.co":      "hotmail.com",
-	"hotmail.com.ar":  "hotmail.com",
-	"hotmali.com":     "hotmail.com",
-	"hotmai.com":      "hotmail.com",
+	// Gmail variants (Gmail does NOT have country-specific .com.ar mailboxes)
+	"gmai.com":       "gmail.com",
+	"gmial.com":      "gmail.com",
+	"gmal.com":       "gmail.com",
+	"gnail.com":      "gmail.com",
+	"gamil.com":      "gmail.com",
+	"gamail.com":     "gmail.com",
+	"gimail.com":     "gmail.com",
+	"gmaill.com":     "gmail.com",
+	"gmaii.com":      "gmail.com",
+	"gmailo.com":     "gmail.com",
+	"gtmail.com":     "gmail.com",
+	"gmil.com":       "gmail.com",
+	"gmail.com.ar":   "gmail.com",
+	"gmail.con":      "gmail.com",
+	"gmail.cpm":      "gmail.com",
+	"gmail.cob":      "gmail.com",
+	"gmail.co":       "gmail.com",
+	"gmail.cm":       "gmail.com",
+	"gmail.om":       "gmail.com",
+	"gmail.coom":     "gmail.com",
+	"gmail.comn":     "gmail.com",
+	"gmail.comi":     "gmail.com",
+	"gmail.com.aom":  "gmail.com",
+	// Hotmail variants (keep hotmail.com.ar intact!)
+	"homail.com":     "hotmail.com",
+	"hotmial.com":    "hotmail.com",
+	"homtail.com":    "hotmail.com",
+	"hotamil.com":    "hotmail.com",
+	"hotamail.com":   "hotmail.com",
+	"hotmaill.com":   "hotmail.com",
+	"hptmail.com":    "hotmail.com",
+	"hotmail.con":    "hotmail.com",
+	"hotmail.cpm":    "hotmail.com",
+	"hotmail.co":     "hotmail.com",
+	"hotmail.om":     "hotmail.com",
+	"hotmail.coml":   "hotmail.com",
+	"hotmail.com.es": "hotmail.es",
+	"hotmali.com":    "hotmail.com",
+	"hotmai.com":     "hotmail.com",
 	// Outlook variants
-	"outlok.com":      "outlook.com",
-	"outllok.com":     "outlook.com",
-	"outlook.con":     "outlook.com",
-	// Yahoo variants
-	"yaho.com":        "yahoo.com",
-	"yahooo.com":      "yahoo.com",
-	"yahoo.con":       "yahoo.com",
-	"yahoo.com.ar":    "yahoo.com",
-	// Live variants
-	"live.com.ar":     "live.com",
+	"outlok.com":     "outlook.com",
+	"outllok.com":    "outlook.com",
+	"oullot.com":     "outlook.com",
+	"outlook.con":    "outlook.com",
+	"outllook.es":    "outlook.es",
+	// Yahoo variants (keep yahoo.com.ar intact!)
+	"yaho.com":       "yahoo.com",
+	"yahooo.com":     "yahoo.com",
+	"yahoo.con":      "yahoo.com",
+	"ahoo.com":       "yahoo.com",
+	"yahool.com.ar":  "yahoo.com.ar",
+	// iCloud variants (iCloud has no .com.ar)
+	"icloud.com.ar":  "icloud.com",
 	// Fibertel (Argentina)
-	"fibertel.com":    "fibertel.com.ar",
+	"fibertel.com":   "fibertel.com.ar",
 	// Arnet (Argentina)
-	"arnet.com":       "arnet.com.ar",
+	"arnet.com":      "arnet.com.ar",
 }
 
 // Sanitize cleans and attempts to fix a single email address.

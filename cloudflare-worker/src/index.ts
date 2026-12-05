@@ -227,8 +227,37 @@ export default {
 							"SELECT sent_count, quota_limit FROM daily_usage WHERE date = ?"
 						).bind(todayStr).first();
 
-						const sentToday = usage?.sent_count || 0;
-						const quotaLimit = campaign.daily_limit || usage?.quota_limit || 200;
+						let sentToday = usage?.sent_count || 0;
+						let quotaLimit = campaign.daily_limit || usage?.quota_limit || 200;
+						let overQuota = sentToday >= quotaLimit;
+						let resetsAt: string | null = null;
+						let quotaSource = "d1";
+
+						// Prefer live rolling-24h quota & resets_at directly from Cloudflare Email Sending API
+						if (env.CF_ACCOUNT_ID && env.CF_API_TOKEN) {
+							try {
+								const limRes = await fetch(
+									`https://api.cloudflare.com/client/v4/accounts/${env.CF_ACCOUNT_ID}/email/sending/limits`,
+									{ headers: { Authorization: `Bearer ${env.CF_API_TOKEN}` } }
+								);
+								if (limRes.ok) {
+									const limData: any = await limRes.json();
+									const cfQuota = limData?.result?.quota?.value;
+									const cfUsage = limData?.result?.usage;
+									if (cfUsage && typeof cfUsage.sent === "number") {
+										sentToday = cfUsage.sent;
+										quotaLimit = cfQuota || quotaLimit;
+										overQuota = Boolean(cfUsage.over_quota) || sentToday >= quotaLimit;
+										resetsAt = cfUsage.resets_at || null;
+										quotaSource = "cloudflare";
+									}
+								}
+							} catch (e: any) {
+								console.error("[CF Email Limits Error]", e);
+							}
+						}
+
+						const remainingQuota = overQuota ? 0 : Math.max(0, quotaLimit - sentToday);
 
 						return new Response(JSON.stringify({
 							active: true,
@@ -245,7 +274,10 @@ export default {
 								date: todayStr,
 								sent_count: sentToday,
 								daily_limit: quotaLimit,
-								remaining_quota: Math.max(0, quotaLimit - sentToday),
+								remaining_quota: remainingQuota,
+								over_quota: overQuota,
+								resets_at: resetsAt,
+								source: quotaSource,
 							},
 						}), {
 							headers: { "Content-Type": "application/json" },
@@ -323,65 +355,220 @@ export default {
 				}
 			}
 
-			// Endpoint: Query next queued invoices from D1
+			// Endpoint: Export Campaign Closing Report as Excel-friendly CSV (UTF-8 BOM, ';' separator)
+			if (url.pathname === "/api/d1/campaigns/export" && request.method === "GET") {
+				if (env.DB) {
+					try {
+						let campaignId = url.searchParams.get("campaign_id") || "";
+						const scope = (url.searchParams.get("scope") || "all").toLowerCase(); // "all" | "failed"
+						if (!campaignId) {
+							const activeCamp: any = await env.DB.prepare(
+								"SELECT id FROM campaigns ORDER BY created_at DESC LIMIT 1"
+							).first();
+							campaignId = activeCamp?.id || "";
+						}
+						if (!campaignId) {
+							return new Response(JSON.stringify({ error: "No campaign found" }), { status: 404, headers: { "Content-Type": "application/json" } });
+						}
+
+						const [invRes, evRes] = await Promise.all([
+							env.DB.prepare(`
+								SELECT invoice_number, client_name, recipient_email, priority_wave, status, message_id, error_reason, sent_at
+								FROM invoices
+								WHERE campaign_id = ?
+								ORDER BY invoice_number ASC
+							`).bind(campaignId).all(),
+							env.DB.prepare(`
+								SELECT recipient, event_type, smtp_code, bounce_type, bounce_reason, message_id, created_at
+								FROM delivery_events
+								ORDER BY created_at ASC
+							`).all(),
+						]);
+
+						const eventsByMsgId = new Map<string, any>();
+						const eventsByEmail = new Map<string, any>();
+						for (const ev of (evRes.results || []) as any[]) {
+							if (ev.message_id) {
+								eventsByMsgId.set(ev.message_id, ev);
+							}
+							if (ev.recipient) {
+								const key = String(ev.recipient).toLowerCase();
+								const prev = eventsByEmail.get(key);
+								// Keep latest event (prefer delivered if re-dispatched and later delivered)
+								if (!prev || ev.event_type === "delivered" || prev.event_type !== "delivered") {
+									eventsByEmail.set(key, ev);
+								}
+							}
+						}
+
+						const csvCell = (val: any) => {
+							const s = String(val ?? "").replace(/\r?\n/g, " ").replace(/"/g, '""');
+							return `"${s}"`;
+						};
+
+						const lines: string[] = [
+							["Nro Factura", "Cliente", "Email", "Wave", "Estado Envio", "Estado Entrega", "Codigo SMTP", "Motivo / Detalle", "Fecha Envio"].map(csvCell).join(";"),
+						];
+
+						for (const inv of (invRes.results || []) as any[]) {
+							const ev = (inv.message_id && eventsByMsgId.get(inv.message_id)) || eventsByEmail.get(String(inv.recipient_email || "").toLowerCase());
+							const deliveryState = ev?.event_type || (inv.status === "SUPPRESSED" ? "suppressed" : (inv.status === "QUEUED" ? "queued" : "pending_confirmation"));
+							const isFailed = deliveryState === "bounced" || deliveryState === "failed" || deliveryState === "complained" || deliveryState === "rejected" || inv.status === "SUPPRESSED" || String(inv.status || "").includes("BOUNCED");
+
+							if (scope === "failed" && !isFailed) {
+								continue;
+							}
+
+							const reason = ev?.bounce_reason || inv.error_reason || (deliveryState === "delivered" ? "250 OK" : "");
+							lines.push([
+								inv.invoice_number,
+								inv.client_name || "",
+								inv.recipient_email,
+								`Wave ${inv.priority_wave || 1}`,
+								inv.status,
+								deliveryState,
+								ev?.smtp_code || "",
+								reason,
+								inv.sent_at || "",
+							].map(csvCell).join(";"));
+						}
+
+						const filename = `reporte_${scope === "failed" ? "fallidos" : "completo"}_${campaignId}.csv`;
+						return new Response("\uFEFF" + lines.join("\r\n"), {
+							headers: {
+								"Content-Type": "text/csv; charset=utf-8",
+								"Content-Disposition": `attachment; filename="${filename}"`,
+							},
+						});
+					} catch (e: any) {
+						console.error("[D1 Export Error]", e);
+						return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { "Content-Type": "application/json" } });
+					}
+				}
+			}
+
+			// Endpoint: Query next queued invoices from D1 (auto-marking suppressed recipients first)
 			if (url.pathname === "/api/d1/invoices/next-batch" && request.method === "GET") {
 				if (env.DB) {
 					const campaignId = url.searchParams.get("campaign_id");
 					const limit = parseInt(url.searchParams.get("limit") || "100");
-					const { results } = await env.DB.prepare(`
-						SELECT * FROM invoices 
-						WHERE campaign_id = ? AND status = 'QUEUED'
-						ORDER BY priority_wave ASC, id ASC
-						LIMIT ?
-					`).bind(campaignId, limit).all();
-					return new Response(JSON.stringify(results || []), {
+
+					// Auto-suppress any queued invoice whose recipient is already in D1 suppressions
+					const [queuedRes, suppRes] = await Promise.all([
+						env.DB.prepare(`
+							SELECT * FROM invoices
+							WHERE campaign_id = ? AND status = 'QUEUED'
+							ORDER BY priority_wave ASC, id ASC
+							LIMIT ?
+						`).bind(campaignId, Math.min(limit + 50, 1200)).all(),
+						env.DB.prepare("SELECT LOWER(email) as email, reason FROM suppressions").all(),
+					]);
+
+					const suppMap = new Map<string, string>();
+					for (const s of (suppRes.results || []) as any[]) {
+						if (s.email) suppMap.set(s.email, s.reason || "Destinatario suprimido");
+					}
+
+					const ready: any[] = [];
+					const toSuppress: any[] = [];
+					for (const inv of (queuedRes.results || []) as any[]) {
+						const em = String(inv.recipient_email || "").toLowerCase();
+						if (suppMap.has(em)) {
+							toSuppress.push(
+								env.DB.prepare(`
+									UPDATE invoices
+									SET status = 'SUPPRESSED', error_reason = ?, updated_at = CURRENT_TIMESTAMP
+									WHERE id = ?
+								`).bind(suppMap.get(em), inv.id)
+							);
+						} else if (ready.length < limit) {
+							ready.push(inv);
+						}
+					}
+
+					for (let i = 0; i < toSuppress.length; i += 50) {
+						await env.DB.batch(toSuppress.slice(i, i + 50));
+					}
+
+					return new Response(JSON.stringify(ready), {
 						headers: { "Content-Type": "application/json" },
 					});
 				}
 			}
 
-			// Endpoint: Mark batch as sent/accepted in D1 and update daily quota
+			// Endpoint: Mark batch as sent/accepted (with optional message_id) or suppressed in D1 and update daily quota
 			if (url.pathname === "/api/d1/invoices/mark-batch-sent" && request.method === "POST") {
 				if (env.DB) {
-					const { campaign_id, sent_ids }: any = await request.json();
-					if (sent_ids && Array.isArray(sent_ids) && sent_ids.length > 0) {
+					const body: any = await request.json();
+					const campaign_id = body.campaign_id;
+					const sentItems: Array<{ id: string; message_id?: string }> = Array.isArray(body.sent_items)
+						? body.sent_items
+						: (Array.isArray(body.sent_ids) ? body.sent_ids.map((id: string) => ({ id })) : []);
+					const suppressedIds: string[] = Array.isArray(body.suppressed_ids) ? body.suppressed_ids : [];
+
+					if (sentItems.length > 0 || suppressedIds.length > 0) {
 						const todayStr = new Date().toISOString().slice(0, 10);
-						const stmts = sent_ids.map((id: string) => {
-							return env.DB.prepare(`
-								UPDATE invoices 
-								SET status = 'ACCEPTED', sent_at = CURRENT_TIMESTAMP, attempts = attempts + 1
-								WHERE id = ?
-							`).bind(id);
-						});
+						const stmts: any[] = [];
 
-						stmts.push(
-							env.DB.prepare(`
-								INSERT INTO daily_usage (date, sent_count, quota_limit, updated_at)
-								VALUES (?, ?, COALESCE((SELECT daily_limit FROM campaigns WHERE id = ?), 200), CURRENT_TIMESTAMP)
-								ON CONFLICT(date) DO UPDATE SET
-									sent_count = sent_count + ?,
-									quota_limit = COALESCE((SELECT daily_limit FROM campaigns WHERE id = ?), quota_limit),
-									updated_at = CURRENT_TIMESTAMP
-							`).bind(todayStr, sent_ids.length, campaign_id, sent_ids.length, campaign_id)
-						);
+						for (const item of sentItems) {
+							stmts.push(
+								env.DB.prepare(`
+									UPDATE invoices
+									SET status = 'ACCEPTED',
+										message_id = COALESCE(NULLIF(?, ''), message_id),
+										sent_at = CURRENT_TIMESTAMP,
+										attempts = attempts + 1,
+										updated_at = CURRENT_TIMESTAMP
+									WHERE id = ?
+								`).bind(item.message_id || "", item.id)
+							);
+						}
 
-						stmts.push(
-							env.DB.prepare(`
-								UPDATE campaigns 
-								SET accepted_count = accepted_count + ?, updated_at = CURRENT_TIMESTAMP
-								WHERE id = ?
-							`).bind(sent_ids.length, campaign_id)
-						);
+						for (const supId of suppressedIds) {
+							stmts.push(
+								env.DB.prepare(`
+									UPDATE invoices
+									SET status = 'SUPPRESSED',
+										error_reason = COALESCE(error_reason, 'Suprimido/rechazado por Cloudflare'),
+										updated_at = CURRENT_TIMESTAMP
+									WHERE id = ?
+								`).bind(supId)
+							);
+						}
+
+						if (sentItems.length > 0) {
+							stmts.push(
+								env.DB.prepare(`
+									INSERT INTO daily_usage (date, sent_count, quota_limit, updated_at)
+									VALUES (?, ?, COALESCE((SELECT daily_limit FROM campaigns WHERE id = ?), 200), CURRENT_TIMESTAMP)
+									ON CONFLICT(date) DO UPDATE SET
+										sent_count = sent_count + ?,
+										quota_limit = COALESCE((SELECT daily_limit FROM campaigns WHERE id = ?), quota_limit),
+										updated_at = CURRENT_TIMESTAMP
+								`).bind(todayStr, sentItems.length, campaign_id, sentItems.length, campaign_id)
+							);
+
+							stmts.push(
+								env.DB.prepare(`
+									UPDATE campaigns
+									SET accepted_count = accepted_count + ?, updated_at = CURRENT_TIMESTAMP
+									WHERE id = ?
+								`).bind(sentItems.length, campaign_id)
+							);
+						}
 
 						for (let i = 0; i < stmts.length; i += 50) {
 							const chunk = stmts.slice(i, i + 50);
 							await env.DB.batch(chunk);
 						}
 
-						return new Response(JSON.stringify({ success: true, updated: sent_ids.length }), {
+						return new Response(JSON.stringify({ success: true, updated: sentItems.length, suppressed: suppressedIds.length }), {
 							headers: { "Content-Type": "application/json" },
 						});
 					}
+					return new Response(JSON.stringify({ success: true, updated: 0, suppressed: 0 }), {
+						headers: { "Content-Type": "application/json" },
+					});
 				}
 			}
 

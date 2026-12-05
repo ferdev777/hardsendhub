@@ -202,7 +202,7 @@ func (p *Pool) processInvoice(job models.InvoiceJob) {
 		// Success
 		p.circuitBreaker.RecordSuccess()
 		p.bounceMonitor.RecordSent() // Capa 4: track sends in bounce rate window
-		_ = p.db.UpdateInvoiceStatus(invoice.ID, models.InvoiceStatusSuccess, nil, attempt)
+		_ = p.db.UpdateInvoiceSent(invoice.ID, resendID, attempt)
 		if job.CampaignInvoiceID != "" {
 			_ = p.db.UpdateCampaignInvoiceResendID(job.CampaignInvoiceID, models.CampaignInvoiceStatusSent, resendID)
 		}
@@ -218,15 +218,29 @@ func (p *Pool) processInvoice(job models.InvoiceJob) {
 		return
 	}
 
-		// Record failure in circuit breaker
-		p.circuitBreaker.RecordFailure()
 		errStr := err.Error()
+		lowerErr := strings.ToLower(errStr)
 		log.Printf("[Worker] Failed to send invoice %s (attempt %d/%d): %s",
 			invoice.InvoiceNumber, attempt, p.cfg.MaxRetries, errStr)
 
+		// Detect suppressed recipients — fail permanently WITHOUT tripping circuit breaker or retrying
+		if strings.Contains(lowerErr, "suppressed") || strings.Contains(lowerErr, "suppression") {
+			reason := "Email suprimido en Cloudflare (rebote previo)"
+			_ = p.db.UpdateInvoiceStatus(invoice.ID, models.InvoiceStatusErrorValidation, &reason, attempt)
+			if job.CampaignInvoiceID != "" {
+				_ = p.db.UpdateCampaignInvoiceStatus(job.CampaignInvoiceID, models.CampaignInvoiceStatusError)
+			}
+			log.Printf("[Worker] Suppressed recipient skipped for %s (%s) without retrying",
+				invoice.InvoiceNumber, invoice.RecipientEmail)
+			return
+		}
+
+		// Record failure in circuit breaker (only for real transport/provider failures)
+		p.circuitBreaker.RecordFailure()
+
 		// Detect permanent errors (invalid email / hard bounce) — don't retry
-		if strings.Contains(errStr, "Invalid") || strings.Contains(errStr, "permanent") ||
-			strings.Contains(errStr, "does not exist") || strings.Contains(errStr, "bounced") {
+		if strings.Contains(lowerErr, "invalid") || strings.Contains(lowerErr, "permanent") ||
+			strings.Contains(lowerErr, "does not exist") || strings.Contains(lowerErr, "bounced") {
 			p.bounceMonitor.RecordHardBounce() // Capa 4: count hard bounce in sliding window
 			reason := "Email inválido rechazado por el servidor (hard bounce)"
 			_ = p.db.UpdateInvoiceStatus(invoice.ID, models.InvoiceStatusErrorValidation, &reason, attempt)

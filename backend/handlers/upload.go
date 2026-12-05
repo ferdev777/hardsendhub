@@ -611,44 +611,51 @@ func (h *UploadHandler) consumeArchiveStream(sess *streamSession, pr *io.PipeRea
 			h.pool.WaitForCompletion()
 			_ = h.db.UpdateJobStatus(jobID, models.JobStatusCompleted)
 
-			sentIDs := h.collectSucceededD1IDs(jobID, cID)
-			if len(sentIDs) > 0 {
-				if err := h.cfSync.MarkBatchSentInD1(cID, sentIDs); err != nil {
-					log.Printf("[Stream] Failed to mark batch sent in D1 for campaign %s: %v", cID, err)
+			sentRecords, suppressedIDs := h.collectJobD1Results(jobID, cID)
+			if len(sentRecords) > 0 || len(suppressedIDs) > 0 {
+				if err := h.cfSync.MarkBatchResultInD1(cID, sentRecords, suppressedIDs); err != nil {
+					log.Printf("[Stream] Failed to sync batch results to D1 for campaign %s: %v", cID, err)
 				}
 			}
 			_ = os.RemoveAll(filepath.Join(h.tempDir, jobID))
-			log.Printf("[Stream] Job %s completed (%d/%d succeeded, synced to D1)", jobID, len(sentIDs), len(jobs))
+			log.Printf("[Stream] Job %s completed (%d/%d succeeded, %d suppressed, synced to D1)", jobID, len(sentRecords), len(jobs), len(suppressedIDs))
 		}(jobsToDispatch, sess.jobID, campaignID)
 	} else {
 		_ = h.db.UpdateJobStatus(sess.jobID, models.JobStatusCompleted)
 	}
 }
 
-// collectSucceededD1IDs queries local SQLite for invoices in jobID that reached SUCCESS
-// so failed sends are never falsely marked ACCEPTED in Cloudflare D1.
-func (h *UploadHandler) collectSucceededD1IDs(jobID, campaignID string) []string {
+// collectJobD1Results queries local SQLite for invoices in jobID that reached SUCCESS (with Message-ID)
+// or permanent validation/suppression failure so D1 stays accurate without infinite QUEUED retries.
+func (h *UploadHandler) collectJobD1Results(jobID, campaignID string) ([]storage.SentInvoiceRecord, []string) {
 	rows, err := h.db.RawConn().Query(
-		"SELECT invoice_number FROM invoices WHERE job_id = ? AND status = ?",
-		jobID, models.InvoiceStatusSuccess,
+		"SELECT invoice_number, status, COALESCE(message_id, '') FROM invoices WHERE job_id = ?",
+		jobID,
 	)
 	if err != nil {
-		log.Printf("[Stream] Failed to query succeeded invoices for job %s: %v", jobID, err)
-		return nil
+		log.Printf("[Stream] Failed to query job results for job %s: %v", jobID, err)
+		return nil, nil
 	}
 	defer rows.Close()
 
-	var sentIDs []string
+	var sent []storage.SentInvoiceRecord
+	var suppressed []string
 	for rows.Next() {
-		var invNum string
-		if err := rows.Scan(&invNum); err == nil {
-			sentIDs = append(sentIDs, fmt.Sprintf("%s_%s", campaignID, invNum))
+		var invNum, status, msgID string
+		if err := rows.Scan(&invNum, &status, &msgID); err == nil {
+			d1ID := fmt.Sprintf("%s_%s", campaignID, invNum)
+			switch status {
+			case models.InvoiceStatusSuccess:
+				sent = append(sent, storage.SentInvoiceRecord{ID: d1ID, MessageID: msgID})
+			case models.InvoiceStatusErrorValidation:
+				suppressed = append(suppressed, d1ID)
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		log.Printf("[Stream] Row iteration error for job %s: %v", jobID, err)
 	}
-	return sentIDs
+	return sent, suppressed
 }
 
 // evaluateStreamEntry applies Anti-Bounce Layers 1 and 2 on a filename before reading the PDF
@@ -677,6 +684,13 @@ func (h *UploadHandler) evaluateStreamEntry(sess *streamSession, filename string
 		return "", "", 0, false
 	}
 
+	// Capa 1 (pre-sanitize): Check original normalized email so domain rewrites never bypass blacklist
+	rawNorm := strings.ToLower(strings.TrimSpace(rawEmail))
+	if (h.repStore != nil && h.repStore.IsBlocked(rawNorm)) || h.db.IsBlacklisted(rawNorm) {
+		atomic.AddInt32(&sess.blockedCount, 1)
+		return "", "", 0, false
+	}
+
 	// Capa 2: Sanitize
 	san := reputation.Sanitize(rawEmail)
 	if san.IsInvalid || !parser.ValidateEmail(san.Fixed) {
@@ -685,7 +699,7 @@ func (h *UploadHandler) evaluateStreamEntry(sess *streamSession, filename string
 	}
 	email := san.Fixed
 
-	// Capa 1: Reputation & Blacklist check
+	// Capa 1 (post-sanitize): Reputation & Blacklist check on canonical email
 	if h.repStore != nil && h.repStore.IsBlocked(email) {
 		atomic.AddInt32(&sess.blockedCount, 1)
 		return "", "", 0, false

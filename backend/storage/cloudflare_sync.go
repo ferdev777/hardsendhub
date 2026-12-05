@@ -223,15 +223,36 @@ func (s *CloudflareSync) GetNextQueuedBatchFromD1(campaignID string, limit int) 
 	return invoices, nil
 }
 
+// SentInvoiceRecord carries an accepted invoice's D1 ID and Cloudflare Message-ID.
+type SentInvoiceRecord struct {
+	ID        string `json:"id"`
+	MessageID string `json:"message_id,omitempty"`
+}
+
 // MarkBatchSentInD1 updates invoices to ACCEPTED and records sent count in daily_usage.
 func (s *CloudflareSync) MarkBatchSentInD1(campaignID string, sentIDs []string) error {
-	if len(sentIDs) == 0 {
+	records := make([]SentInvoiceRecord, 0, len(sentIDs))
+	for _, id := range sentIDs {
+		records = append(records, SentInvoiceRecord{ID: id})
+	}
+	return s.MarkBatchResultInD1(campaignID, records, nil)
+}
+
+// MarkBatchResultInD1 updates accepted invoices (with message_id) and permanently suppressed/failed invoices in D1.
+func (s *CloudflareSync) MarkBatchResultInD1(campaignID string, sent []SentInvoiceRecord, suppressedIDs []string) error {
+	if len(sent) == 0 && len(suppressedIDs) == 0 {
 		return nil
+	}
+	sentIDs := make([]string, 0, len(sent))
+	for _, rec := range sent {
+		sentIDs = append(sentIDs, rec.ID)
 	}
 	url := fmt.Sprintf("%s/api/d1/invoices/mark-batch-sent", s.workerURL)
 	payload := map[string]interface{}{
-		"campaign_id": campaignID,
-		"sent_ids":    sentIDs,
+		"campaign_id":    campaignID,
+		"sent_ids":       sentIDs,
+		"sent_items":     sent,
+		"suppressed_ids": suppressedIDs,
 	}
 	b, _ := json.Marshal(payload)
 	resp, err := s.doWithRetry(func() (*http.Request, error) {

@@ -600,18 +600,25 @@ func (h *CampaignHandler) DispatchDaily(w http.ResponseWriter, r *http.Request) 
 		h.pool.WaitForCompletion()
 		_ = h.db.UpdateJobStatus(jobID, models.JobStatusCompleted)
 
-		// Mark ONLY actually succeeded invoices as ACCEPTED in D1
-		var succeededIDs []string
+		// Sync ACCEPTED (with Message-ID) and permanently SUPPRESSED/rejected invoices to D1
+		var sentRecords []storage.SentInvoiceRecord
+		var suppressedIDs []string
 		rows, err := h.db.RawConn().Query(
-			"SELECT invoice_number FROM invoices WHERE job_id = ? AND status = ?",
-			jobID, models.InvoiceStatusSuccess,
+			"SELECT invoice_number, status, COALESCE(message_id, '') FROM invoices WHERE job_id = ?",
+			jobID,
 		)
 		if err == nil {
 			defer rows.Close()
 			for rows.Next() {
-				var invNum string
-				if err := rows.Scan(&invNum); err == nil {
-					succeededIDs = append(succeededIDs, fmt.Sprintf("%s_%s", cID, invNum))
+				var invNum, status, msgID string
+				if err := rows.Scan(&invNum, &status, &msgID); err == nil {
+					d1ID := fmt.Sprintf("%s_%s", cID, invNum)
+					switch status {
+					case models.InvoiceStatusSuccess:
+						sentRecords = append(sentRecords, storage.SentInvoiceRecord{ID: d1ID, MessageID: msgID})
+					case models.InvoiceStatusErrorValidation:
+						suppressedIDs = append(suppressedIDs, d1ID)
+					}
 				}
 			}
 			if err := rows.Err(); err != nil {
@@ -619,13 +626,13 @@ func (h *CampaignHandler) DispatchDaily(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 
-		if len(succeededIDs) > 0 {
-			if err := cfSync.MarkBatchSentInD1(cID, succeededIDs); err != nil {
-				log.Printf("[DispatchDaily] Failed to mark batch sent in D1 for campaign %s: %v", cID, err)
+		if len(sentRecords) > 0 || len(suppressedIDs) > 0 {
+			if err := cfSync.MarkBatchResultInD1(cID, sentRecords, suppressedIDs); err != nil {
+				log.Printf("[DispatchDaily] Failed to sync batch results to D1 for campaign %s: %v", cID, err)
 			}
 		}
 		_ = os.RemoveAll(filepath.Join(h.cfg.TempDir, jobID))
-		log.Printf("[DispatchDaily] Completed dispatch of %d/%d invoices for campaign %s (job %s)", len(succeededIDs), submitted, cID, jobID)
+		log.Printf("[DispatchDaily] Completed dispatch of %d/%d invoices (%d suppressed) for campaign %s (job %s)", len(sentRecords), submitted, len(suppressedIDs), cID, jobID)
 	}(invoices, jobID, campaignID)
 
 	w.Header().Set("Content-Type", "application/json")

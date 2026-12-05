@@ -190,6 +190,7 @@ func (db *DB) migrate() error {
 
 	// Add engagement & resend_id columns to campaign_invoices if they don't exist
 	campaignInvoiceAlterations := []string{
+		"ALTER TABLE invoices ADD COLUMN message_id TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE campaign_invoices ADD COLUMN resend_id TEXT NOT NULL DEFAULT ''",
 		"ALTER TABLE campaign_invoices ADD COLUMN opened INTEGER NOT NULL DEFAULT 0",
 		"ALTER TABLE campaign_invoices ADD COLUMN bounced INTEGER NOT NULL DEFAULT 0",
@@ -357,6 +358,16 @@ func (db *DB) UpdateInvoiceStatus(invoiceID, status string, errorReason *string,
 	_, err := db.conn.Exec(
 		"UPDATE invoices SET status = ?, error_reason = ?, attempts = ?, last_attempt_at = ? WHERE id = ?",
 		status, errorReason, attempts, now, invoiceID,
+	)
+	return err
+}
+
+// UpdateInvoiceSent marks an invoice as SUCCESS and persists the provider Message-ID.
+func (db *DB) UpdateInvoiceSent(invoiceID, messageID string, attempts int) error {
+	now := time.Now()
+	_, err := db.conn.Exec(
+		"UPDATE invoices SET status = ?, error_reason = NULL, message_id = ?, attempts = ?, last_attempt_at = ? WHERE id = ?",
+		models.InvoiceStatusSuccess, messageID, attempts, now, invoiceID,
 	)
 	return err
 }
